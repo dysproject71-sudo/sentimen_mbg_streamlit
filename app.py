@@ -4,6 +4,7 @@ Sistem Analisis Klasifikasi Sentimen MBG
 """
 
 import os, io, warnings
+from datetime import datetime as datetime_mod
 warnings.filterwarnings("ignore")
 
 import streamlit as st
@@ -21,44 +22,6 @@ from wordcloud import WordCloud
 import db
 import model as ml
 from preprocessing import preprocess_dataframe, preprocess_with_steps
-
-# ─── Path dataset bawaan (otomatis, tanpa upload manual) ────────────────────
-BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
-CSV_DEFAULT_PATH = os.path.join(BASE_DIR, "data", "hasil_labeling_sentimen.csv")
-
-REQUIRED_COLS = {"Username", "Datetime", "Text", "skor_sentimen",
-                 "n_kata_positif", "n_kata_negatif", "label"}
-
-
-def auto_import_dataset(force: bool = False):
-    """
-    Muat dataset bawaan (CSV di folder data/) ke database secara otomatis.
-    Dipanggil saat aplikasi start (jika DB kosong) atau saat user menekan
-    tombol 'Impor Ulang'. Tidak ada file uploader -- semua otomatis.
-
-    Return: (berhasil: bool, pesan: str, jumlah_baris: int)
-    """
-    if not os.path.exists(CSV_DEFAULT_PATH):
-        return False, f"File dataset bawaan tidak ditemukan: {CSV_DEFAULT_PATH}", 0
-
-    try:
-        df_up = pd.read_csv(CSV_DEFAULT_PATH)
-    except Exception as e:
-        return False, f"Gagal membaca file dataset bawaan: {e}", 0
-
-    missing = REQUIRED_COLS - set(df_up.columns)
-    if missing:
-        return False, f"Kolom berikut tidak ditemukan pada dataset bawaan: {missing}", 0
-
-    if force:
-        msg = db.delete_dataset()
-        if msg != "Sukses":
-            return False, f"Gagal menghapus data lama: {msg}", 0
-
-    n, msg = db.insert_dataset(df_up)
-    if msg == "Sukses":
-        return True, f"{n:,} baris dataset berhasil dimuat otomatis ke database.", n
-    return False, f"Gagal menyimpan dataset: {msg}", 0
 
 # ─── Konfigurasi halaman ─────────────────────────────────────────────────────
 st.set_page_config(
@@ -152,7 +115,7 @@ def halaman_login():
             ok, msg = db.test_connection()
             if not ok:
                 st.error(f"❌ Koneksi database gagal: {msg}")
-                st.info("Pastikan XAMPP MySQL aktif dan database sudah diimport.")
+                st.info("Buka menu 'Kelola Database' setelah login untuk mengatur file database.")
                 return
 
             user = db.login_user(username, password)
@@ -175,7 +138,8 @@ def halaman_login():
 # ═══════════════════════════════════════════════════════════════════════════════
 MENU_ITEMS = [
     "🏠 Dashboard",
-    "📤 Dataset",
+    "🗄️ Kelola Database",
+    "📤 Import Dataset",
     "📋 Data Sentimen",
     "🔧 Preprocessing",
     "🤖 Training Model",
@@ -355,49 +319,171 @@ def halaman_dashboard():
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# HALAMAN KELOLA DATABASE (SQLite — tanpa XAMPP)
+# ═══════════════════════════════════════════════════════════════════════════════
+def halaman_database():
+    st.markdown("""
+    <div class='banner'>
+      <h1>🗄️ Kelola Database</h1>
+      <p>Database SQLite lokal — tidak perlu XAMPP / server MySQL</p>
+    </div>""", unsafe_allow_html=True)
+
+    stats = db.get_db_stats()
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("💾 Ukuran File", f"{stats['size_kb']:.1f} KB")
+    c2.metric("👤 Users", f"{stats['users']:,}")
+    c3.metric("📋 Data Sentimen", f"{stats['dataset_sentimen']:,}")
+    c4.metric("📊 Hasil Evaluasi", f"{stats['hasil_evaluasi']:,}")
+
+    st.caption(f"📍 Lokasi file aktif: `{stats['path']}`")
+
+    ok, msg = db.test_connection()
+    if ok:
+        st.success(f"🟢 {msg}")
+    else:
+        st.error(f"🔴 {msg}")
+
+    st.markdown("---")
+
+    tab_upload, tab_backup, tab_reset = st.tabs(
+        ["📤 Upload Database", "⬇️ Backup / Download", "♻️ Reset Database"]
+    )
+
+    # ── Upload / ganti file database ────────────────────────────────────
+    with tab_upload:
+        st.subheader("Upload File Database (.sqlite / .db)")
+        st.write(
+            "Punya file database SQLite dari komputer/perangkat lain? "
+            "Upload di sini untuk menggantikan database yang sedang aktif. "
+            "Database lama akan otomatis dicadangkan (`.bak-tanggaljam`) "
+            "sebelum ditimpa."
+        )
+        up_db = st.file_uploader(
+            "Pilih file database", type=["sqlite", "db", "sqlite3"],
+            key="upload_db_file",
+        )
+        if up_db is not None:
+            st.info(f"File dipilih: **{up_db.name}** ({up_db.size/1024:.1f} KB)")
+            konfirmasi = st.checkbox(
+                "Saya paham data yang sedang aktif akan digantikan oleh file ini."
+            )
+            if st.button("🚀 Ganti Database Sekarang", disabled=not konfirmasi,
+                        use_container_width=True):
+                with st.spinner("Mengganti database…"):
+                    ok, msg = db.replace_db_bytes(up_db.getvalue())
+                if ok:
+                    st.success(f"✅ {msg}")
+                    st.rerun()
+                else:
+                    st.error(f"❌ Gagal: {msg}")
+
+    # ── Backup / download ───────────────────────────────────────────────
+    with tab_backup:
+        st.subheader("Download / Backup Database Saat Ini")
+        st.write(
+            "Unduh file database aktif sebagai cadangan, atau untuk dipindahkan "
+            "ke komputer lain (tinggal upload lagi lewat tab **Upload Database**)."
+        )
+        try:
+            db_bytes = db.get_db_bytes()
+            st.download_button(
+                "⬇️ Download Database (.sqlite)",
+                data=db_bytes,
+                file_name=f"db_sentimen_mbg_{datetime_mod.now():%Y%m%d_%H%M%S}.sqlite",
+                mime="application/octet-stream",
+                use_container_width=True,
+            )
+        except FileNotFoundError:
+            st.warning("File database belum ada.")
+
+    # ── Reset ────────────────────────────────────────────────────────────
+    with tab_reset:
+        st.subheader("Reset Database ke Kondisi Awal")
+        st.warning(
+            "⚠️ Semua data (dataset sentimen, hasil evaluasi, dan pengguna) "
+            "akan dihapus. Akun **admin/admin123** akan dibuat ulang."
+        )
+        konfirmasi_reset = st.checkbox("Saya yakin ingin mereset database ini.")
+        if st.button("♻️ Reset Sekarang", disabled=not konfirmasi_reset,
+                    use_container_width=True):
+            with st.spinner("Mereset database…"):
+                ok, msg = db.reset_db()
+            if ok:
+                st.success(f"✅ {msg}")
+                st.rerun()
+            else:
+                st.error(f"❌ Gagal: {msg}")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # HALAMAN IMPORT DATASET
 # ═══════════════════════════════════════════════════════════════════════════════
 def halaman_import():
     st.markdown("""
     <div class='banner'>
-      <h1>📤 Dataset</h1>
-      <p>Dataset dimuat otomatis dari file bawaan — tidak perlu upload manual</p>
+      <h1>📤 Import Dataset</h1>
+      <p>Upload file CSV atau Excel ke database</p>
     </div>""", unsafe_allow_html=True)
 
-    st.caption(f"📁 Sumber file otomatis: `data/{os.path.basename(CSV_DEFAULT_PATH)}`")
-
     n_exist = db.count_dataset()
-
     if n_exist > 0:
-        st.success(f"✅ Database sudah berisi **{n_exist:,}** baris data (dimuat otomatis).")
-
-        df_preview = db.get_dataset()
-        if not df_preview.empty:
-            st.subheader("Preview Data (5 baris pertama)")
-            st.dataframe(
-                df_preview[["Username","Datetime","Text","label"]].head(),
-                use_container_width=True,
-            )
-
-        st.markdown("---")
-        if st.button("🔄 Muat Ulang Dataset (Hapus data lama & impor ulang)",
-                      use_container_width=True):
-            with st.spinner("Memuat ulang dataset secara otomatis…"):
-                ok, msg, n = auto_import_dataset(force=True)
-            if ok:
-                st.success(msg)
-                st.rerun()
-            else:
-                st.error(msg)
+        st.warning(f"⚠️ Database sudah berisi **{n_exist:,}** baris data.")
+        hapus = st.checkbox("Hapus data lama sebelum import ulang")
     else:
-        st.info("Database masih kosong. Memuat dataset bawaan secara otomatis…")
-        with st.spinner("Memuat dataset otomatis…"):
-            ok, msg, n = auto_import_dataset(force=False)
-        if ok:
-            st.success(msg)
-            st.rerun()
-        else:
-            st.error(msg)
+        hapus = False
+
+    uploaded = st.file_uploader(
+        "Pilih file CSV atau Excel",
+        type=["csv","xlsx","xls"],
+    )
+
+    if uploaded:
+        try:
+            if uploaded.name.endswith(".csv"):
+                df_up = pd.read_csv(uploaded)
+            else:
+                df_up = pd.read_excel(uploaded)
+        except Exception as e:
+            st.error(f"Gagal membaca file: {e}"); return
+
+        st.subheader("Preview Data (5 baris pertama)")
+        st.dataframe(df_up.head(), use_container_width=True)
+        st.caption(f"Total baris: {len(df_up):,} | Kolom: {list(df_up.columns)}")
+
+        required = {"Username","Datetime","Text","skor_sentimen",
+                    "n_kata_positif","n_kata_negatif","label"}
+        missing  = required - set(df_up.columns)
+        if missing:
+            st.error(f"Kolom berikut tidak ditemukan: {missing}")
+            return
+
+        if st.button("💾 Simpan ke Database", use_container_width=True):
+            with st.spinner("Menyimpan data…"):
+                if hapus:
+                    msg = db.delete_dataset()
+                    if msg != "Sukses":
+                        st.error(f"Gagal hapus data lama: {msg}"); return
+                    st.success("Data lama berhasil dihapus.")
+
+                n, msg = db.insert_dataset(df_up)
+                if msg == "Sukses":
+                    st.success(f"✅ {n:,} baris berhasil disimpan ke database!")
+                else:
+                    st.error(f"Gagal: {msg}")
+    else:
+        # Tampilkan contoh format
+        st.info("Format kolom yang diharapkan:")
+        sample = pd.DataFrame({
+            "Username":       ["user_001"],
+            "Datetime":       ["2025-01-01 10:00:00"],
+            "Text":           ["Program MBG sangat bermanfaat"],
+            "skor_sentimen":  [0.8],
+            "n_kata_positif": [2],
+            "n_kata_negatif": [0],
+            "label":          ["Positif"],
+        })
+        st.dataframe(sample, use_container_width=True)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -737,18 +823,11 @@ def main():
         halaman_login()
         return
 
-    # ─── Muat dataset bawaan otomatis (sekali saja) jika DB masih kosong ────
-    if not st.session_state.get("dataset_auto_loaded", False):
-        if db.count_dataset() == 0:
-            ok, msg, n = auto_import_dataset(force=False)
-            if ok:
-                st.toast(msg, icon="✅")
-        st.session_state["dataset_auto_loaded"] = True
-
     menu = render_sidebar()
 
     if   menu == "🏠 Dashboard":           halaman_dashboard()
-    elif menu == "📤 Dataset":              halaman_import()
+    elif menu == "🗄️ Kelola Database":     halaman_database()
+    elif menu == "📤 Import Dataset":      halaman_import()
     elif menu == "📋 Data Sentimen":       halaman_data()
     elif menu == "🔧 Preprocessing":       halaman_preprocessing()
     elif menu == "🤖 Training Model":      halaman_training()
