@@ -22,6 +22,44 @@ import db
 import model as ml
 from preprocessing import preprocess_dataframe, preprocess_with_steps
 
+# ─── Path dataset bawaan (otomatis, tanpa upload manual) ────────────────────
+BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
+CSV_DEFAULT_PATH = os.path.join(BASE_DIR, "data", "hasil_labeling_sentimen.csv")
+
+REQUIRED_COLS = {"Username", "Datetime", "Text", "skor_sentimen",
+                 "n_kata_positif", "n_kata_negatif", "label"}
+
+
+def auto_import_dataset(force: bool = False):
+    """
+    Muat dataset bawaan (CSV di folder data/) ke database secara otomatis.
+    Dipanggil saat aplikasi start (jika DB kosong) atau saat user menekan
+    tombol 'Impor Ulang'. Tidak ada file uploader -- semua otomatis.
+
+    Return: (berhasil: bool, pesan: str, jumlah_baris: int)
+    """
+    if not os.path.exists(CSV_DEFAULT_PATH):
+        return False, f"File dataset bawaan tidak ditemukan: {CSV_DEFAULT_PATH}", 0
+
+    try:
+        df_up = pd.read_csv(CSV_DEFAULT_PATH)
+    except Exception as e:
+        return False, f"Gagal membaca file dataset bawaan: {e}", 0
+
+    missing = REQUIRED_COLS - set(df_up.columns)
+    if missing:
+        return False, f"Kolom berikut tidak ditemukan pada dataset bawaan: {missing}", 0
+
+    if force:
+        msg = db.delete_dataset()
+        if msg != "Sukses":
+            return False, f"Gagal menghapus data lama: {msg}", 0
+
+    n, msg = db.insert_dataset(df_up)
+    if msg == "Sukses":
+        return True, f"{n:,} baris dataset berhasil dimuat otomatis ke database.", n
+    return False, f"Gagal menyimpan dataset: {msg}", 0
+
 # ─── Konfigurasi halaman ─────────────────────────────────────────────────────
 st.set_page_config(
     page_title="Sentimen MBG",
@@ -137,7 +175,7 @@ def halaman_login():
 # ═══════════════════════════════════════════════════════════════════════════════
 MENU_ITEMS = [
     "🏠 Dashboard",
-    "📤 Import Dataset",
+    "📤 Dataset",
     "📋 Data Sentimen",
     "🔧 Preprocessing",
     "🤖 Training Model",
@@ -322,68 +360,44 @@ def halaman_dashboard():
 def halaman_import():
     st.markdown("""
     <div class='banner'>
-      <h1>📤 Import Dataset</h1>
-      <p>Upload file CSV atau Excel ke database</p>
+      <h1>📤 Dataset</h1>
+      <p>Dataset dimuat otomatis dari file bawaan — tidak perlu upload manual</p>
     </div>""", unsafe_allow_html=True)
 
+    st.caption(f"📁 Sumber file otomatis: `data/{os.path.basename(CSV_DEFAULT_PATH)}`")
+
     n_exist = db.count_dataset()
+
     if n_exist > 0:
-        st.warning(f"⚠️ Database sudah berisi **{n_exist:,}** baris data.")
-        hapus = st.checkbox("Hapus data lama sebelum import ulang")
-    else:
-        hapus = False
+        st.success(f"✅ Database sudah berisi **{n_exist:,}** baris data (dimuat otomatis).")
 
-    uploaded = st.file_uploader(
-        "Pilih file CSV atau Excel",
-        type=["csv","xlsx","xls"],
-    )
+        df_preview = db.get_dataset()
+        if not df_preview.empty:
+            st.subheader("Preview Data (5 baris pertama)")
+            st.dataframe(
+                df_preview[["Username","Datetime","Text","label"]].head(),
+                use_container_width=True,
+            )
 
-    if uploaded:
-        try:
-            if uploaded.name.endswith(".csv"):
-                df_up = pd.read_csv(uploaded)
+        st.markdown("---")
+        if st.button("🔄 Muat Ulang Dataset (Hapus data lama & impor ulang)",
+                      use_container_width=True):
+            with st.spinner("Memuat ulang dataset secara otomatis…"):
+                ok, msg, n = auto_import_dataset(force=True)
+            if ok:
+                st.success(msg)
+                st.rerun()
             else:
-                df_up = pd.read_excel(uploaded)
-        except Exception as e:
-            st.error(f"Gagal membaca file: {e}"); return
-
-        st.subheader("Preview Data (5 baris pertama)")
-        st.dataframe(df_up.head(), use_container_width=True)
-        st.caption(f"Total baris: {len(df_up):,} | Kolom: {list(df_up.columns)}")
-
-        required = {"Username","Datetime","Text","skor_sentimen",
-                    "n_kata_positif","n_kata_negatif","label"}
-        missing  = required - set(df_up.columns)
-        if missing:
-            st.error(f"Kolom berikut tidak ditemukan: {missing}")
-            return
-
-        if st.button("💾 Simpan ke Database", use_container_width=True):
-            with st.spinner("Menyimpan data…"):
-                if hapus:
-                    msg = db.delete_dataset()
-                    if msg != "Sukses":
-                        st.error(f"Gagal hapus data lama: {msg}"); return
-                    st.success("Data lama berhasil dihapus.")
-
-                n, msg = db.insert_dataset(df_up)
-                if msg == "Sukses":
-                    st.success(f"✅ {n:,} baris berhasil disimpan ke database!")
-                else:
-                    st.error(f"Gagal: {msg}")
+                st.error(msg)
     else:
-        # Tampilkan contoh format
-        st.info("Format kolom yang diharapkan:")
-        sample = pd.DataFrame({
-            "Username":       ["user_001"],
-            "Datetime":       ["2025-01-01 10:00:00"],
-            "Text":           ["Program MBG sangat bermanfaat"],
-            "skor_sentimen":  [0.8],
-            "n_kata_positif": [2],
-            "n_kata_negatif": [0],
-            "label":          ["Positif"],
-        })
-        st.dataframe(sample, use_container_width=True)
+        st.info("Database masih kosong. Memuat dataset bawaan secara otomatis…")
+        with st.spinner("Memuat dataset otomatis…"):
+            ok, msg, n = auto_import_dataset(force=False)
+        if ok:
+            st.success(msg)
+            st.rerun()
+        else:
+            st.error(msg)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -723,10 +737,18 @@ def main():
         halaman_login()
         return
 
+    # ─── Muat dataset bawaan otomatis (sekali saja) jika DB masih kosong ────
+    if not st.session_state.get("dataset_auto_loaded", False):
+        if db.count_dataset() == 0:
+            ok, msg, n = auto_import_dataset(force=False)
+            if ok:
+                st.toast(msg, icon="✅")
+        st.session_state["dataset_auto_loaded"] = True
+
     menu = render_sidebar()
 
     if   menu == "🏠 Dashboard":           halaman_dashboard()
-    elif menu == "📤 Import Dataset":      halaman_import()
+    elif menu == "📤 Dataset":              halaman_import()
     elif menu == "📋 Data Sentimen":       halaman_data()
     elif menu == "🔧 Preprocessing":       halaman_preprocessing()
     elif menu == "🤖 Training Model":      halaman_training()
